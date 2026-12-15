@@ -1,10 +1,10 @@
 # Invoke-InPlaceRepair
 
-A PowerShell script that silently repairs Windows 11 devices whose cumulative updates keep failing because of component store corruption, by running an **in-place upgrade that keeps apps, files and settings**. Built for running across a fleet from an RMM tool (NinjaOne, Intune, PDQ and so on) as SYSTEM.
+A PowerShell script that silently repairs Windows 11 devices whose cumulative updates keep failing because of component store corruption, by running an **in-place upgrade that keeps apps, files and settings**. It's built for running across a fleet from an RMM tool (NinjaOne, Intune, PDQ and so on) as SYSTEM, with safety checks so it only touches devices that need it, and only with media that matches the device.
 
 ## The problem it fixes
 
-The update fails over and over, usually with one of these codes:
+The update fails over and over:
 
 | Where you see it | Code |
 |---|---|
@@ -14,73 +14,101 @@ The update fails over and over, usually with one of these codes:
 
 Cumulative updates are built as differences against the original (RTM) versions of Windows components. If those originals are missing from `C:\Windows\WinSxS`, Windows can't build the new files, and every cumulative update fails at the staging step.
 
-Try `DISM /Online /Cleanup-Image /RestoreHealth` first ([Repair-ComponentStore](../Repair-ComponentStore/) does this and retries the update). If it doesn't fix it (Windows Update can't always supply the missing originals), an in-place upgrade from install media rebuilds the component store. This script does that silently, at scale, with safety checks.
+Try `DISM /Online /Cleanup-Image /RestoreHealth` first: [Repair-ComponentStore](../Repair-ComponentStore/) does this and retries the update. If that doesn't fix it (Windows Update can't always supply the missing originals), an in-place upgrade from matching install media rebuilds the component store. This script does that silently and at scale.
 
-## What it does
+### Which error triggers the repair
 
-1. **Skips devices it shouldn't touch:** already patched (`-MinUBR`), or no `0x800f081f` staging failures in the Setup log in the last 30 days (override with `-Force`).
-2. **Checks the basics:** admin/SYSTEM, at least 30 GB free, on mains power, and whether a restart is pending.
-3. **Picks the right ISO** for the language Windows was originally installed in. "Keep apps and files" only works when the ISO language matches.
-4. **Downloads or copies the ISO** (HTTPS or UNC), with progress every 15 seconds. Catches expired Microsoft download links before it starts.
-5. **Checks the ISO matches** the device's edition, build and language before running setup.
-6. **Runs `setup.exe /auto upgrade /quiet`**, with progress every 30 seconds (setup's percentage plus the latest line of `setupact.log`).
-7. **Deletes the ISO** after success. If setup fails, the ISO is kept so a re-run doesn't download it again.
-8. **Never restarts** unless you pass `-Reboot`.
+The script decides from the **`0x800f081f` staging failure in the Setup event log**, because that's the actual component store problem this fixes. `0x80240035` and `0x80240022` are generic Windows Update results with several possible causes, so the script logs how many it finds for information, but they don't trigger a three-hour reinstall on their own. Use `-Force` to run on a device regardless.
+
+## Modes
+
+| Mode | What it does |
+|---|---|
+| `-CheckOnly` | Reports whether the device qualifies and the ISO settings are valid. Downloads nothing, changes nothing. |
+| `-CompatScanOnly` | Downloads and verifies the ISO, then runs setup's compatibility scan (`/compat scanonly`). The verified ISO stays cached for the real run. |
+| *(default)* | Downloads and verifies the ISO, then runs the silent in-place upgrade. |
+| `-Verify` | Run **after the restart**: confirms the upgrade completed, the target build was reached, there are no new `0x800f081f` failures, the component store is healthy, and the domain trust works. |
+
+## Safety checks
+
+Before setup runs, the script checks all of the following:
+
+- **One run at a time.** A system-wide lock means a second run exits straight away (also if Windows Setup is already running).
+- **Needs the repair.** It skips devices already at `-MinVersion` and devices without `0x800f081f` staging failures (unless `-Force`).
+- **No pending restart.** It skips the device until it has restarted (unless `-IgnorePendingRestart`).
+- **Secure source.** Only HTTPS URLs or UNC paths are accepted; plain HTTP is refused, including HTTPS links that redirect to HTTP.
+- **Verified ISO.** The ISO's SHA-256 must match `-IsoSha256`, checked after downloading and again before reusing a cached copy. `setup.exe` on the ISO must carry a valid Microsoft signature.
+- **Matching media.** The ISO's build, edition, architecture (x64/ARM64) and base language must match the device. A **newer build** is refused unless you pass `-AllowFeatureUpgrade`, because that's a feature upgrade, not a repair. A newer update revision on the same build is fine.
+- **Hard timeouts.** The download (default 120 min) and setup (default 240 min) are stopped cleanly if they run over. Stopping setup before the restart is safe, since nothing has been applied to the running Windows yet.
+- **No surprise restarts.** It never restarts the device unless you pass `-Reboot`.
+- **64-bit only.** If a 32-bit RMM agent starts it, the script relaunches itself in 64-bit PowerShell.
 
 ## Requirements
 
 - Windows 11 (also works on Windows 10 with Windows 10 media)
 - Windows PowerShell 5.1, run as administrator or SYSTEM
 - A Windows ISO that matches the devices:
-  - **The same build or newer:** for example, 26100 media for 24H2 devices.
+  - **The same build:** for example, 26100 media for 24H2 devices.
   - **The same base language:** check `HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language\InstallLanguage`. `0409` is en-US, `0809` is en-GB.
-  - **An edition matching the device:** the standard multi-edition ISO covers Home, Pro and Education.
+  - **The same architecture and an edition matching the device:** the standard multi-edition ISO covers Home, Pro and Education.
+- The ISO's **SHA-256 hash.** Microsoft lists it on the [Windows 11 download page](https://www.microsoft.com/software-download/windows11) under "Verify your download", or calculate it with `Get-FileHash` from a copy you trust.
 
-You can download ISOs from [Microsoft's Windows 11 download page](https://www.microsoft.com/software-download/windows11). Those links expire after 24 hours, so for a rollout that takes longer, host the ISO yourself (file share, Azure blob, SharePoint direct link) and point the script at that.
+Microsoft's download links expire after 24 hours. For a rollout that takes longer, host the ISO yourself (file share, Azure blob, SharePoint direct link) and point the script at that.
 
 ## Usage
 
-Check which devices qualify, without changing anything:
+**1. Check which devices qualify** (changes nothing):
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -CheckOnly
+.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -MinVersion 26100.4351 -CheckOnly
 ```
 
-One ISO for all devices:
+**2. Optionally, run a compatibility scan** (downloads and caches the verified ISO):
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoSource 'https://example.com/Win11_en-us.iso'
+.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -CompatScanOnly
 ```
 
-Different ISOs per base language (hashtable):
+**3. Run the repair:**
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoByLanguage @{
-    'en-US' = 'https://example.com/Win11_en-us.iso'
-    'en-GB' = 'https://example.com/Win11_en-gb.iso'
-}
+.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -MinVersion 26100.4351
 ```
 
-Same thing as a single string, for RMM tools that only pass text parameters:
+**4. Restart the device, then verify:**
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoByLanguage "en-US=https://example.com/Win11_en-us.iso|en-GB=https://example.com/Win11_en-gb.iso"
+.\Invoke-InPlaceRepair.ps1 -Verify -MinVersion 26100.4351
 ```
 
-Skip devices already on the update that was failing (e.g. build 26100.4351), and let setup restart the device when it's ready:
+**Different ISOs per base language** (hashtable):
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -MinUBR 4351 -Reboot
+.\Invoke-InPlaceRepair.ps1 `
+    -IsoByLanguage @{ 'en-US' = 'https://example.com/Win11_en-us.iso'; 'en-GB' = 'https://example.com/Win11_en-gb.iso' } `
+    -IsoSha256     @{ 'en-US' = '<sha256 of en-us iso>';              'en-GB' = '<sha256 of en-gb iso>' }
+```
+
+The same thing as single strings, for RMM tools that only pass text parameters:
+
+```powershell
+.\Invoke-InPlaceRepair.ps1 -IsoByLanguage "en-US=https://example.com/Win11_en-us.iso|en-GB=https://example.com/Win11_en-gb.iso" -IsoSha256 "en-US=<hash>|en-GB=<hash>"
 ```
 
 ### Parameters
 
 | Parameter | Description |
 |---|---|
-| `-IsoSource` | One ISO (UNC path or HTTPS URL) for every device. |
+| `-IsoSource` | One ISO (HTTPS URL or UNC path) for every device. |
 | `-IsoByLanguage` | One ISO per base language, as a hashtable or `"lang=source\|lang=source"`. |
-| `-MinUBR` | Skip devices at or above this update build revision. `0` (default) = don't skip. |
-| `-CheckOnly` | Report whether the device qualifies. Downloads nothing, installs nothing. |
+| `-IsoSha256` | Expected SHA-256: one hash, or one per language in the same formats. Required unless `-SkipHashCheck`. |
+| `-SkipHashCheck` | Don't require a hash. Not recommended; the setup.exe signature is still checked. |
+| `-MinVersion` | Target build and revision, e.g. `26100.4351`. Devices at or above it are skipped; `-Verify` checks the device reached it. |
+| `-AllowFeatureUpgrade` | Allow an ISO with a newer build than the device. |
+| `-IgnorePendingRestart` | Run even if a restart is pending. |
+| `-DownloadTimeoutMinutes` | Abort the download after this long. Default 120. |
+| `-SetupTimeoutMinutes` | Stop setup after this long. Default 240. |
+| `-CheckOnly` / `-CompatScanOnly` / `-Verify` | Modes; see above. Use one at a time. |
 | `-Force` | Run even if no `0x800f081f` staging failures are found. |
 | `-Reboot` | Let setup restart the device automatically. |
 
@@ -88,33 +116,51 @@ Skip devices already on the update that was failing (e.g. build 26100.4351), and
 
 | Code | Meaning |
 |---|---|
-| 0 | Setup staged successfully. Restart to finish (automatic with `-Reboot`). |
-| 10 | Skipped: already patched (`-MinUBR`). |
+| 0 | Setup staged. Restart to finish (automatic with `-Reboot`), then run `-Verify`. |
+| 10 | Skipped: already at or above `-MinVersion`. |
 | 11 | Skipped: no `0x800f081f` staging failures found (use `-Force` to override). |
 | 12 | `-CheckOnly`: device qualifies, nothing done. |
+| 13 | `-CompatScanOnly`: no compatibility problems found. |
+| 14 | `-Verify`: repair completed and device is healthy. |
 | 20 | Not running as administrator/SYSTEM. |
 | 21 | Less than 30 GB free. |
 | 22 | On battery. |
-| 23 | ISO download/copy failed, or the download link has expired. |
-| 24 | ISO doesn't match the device (build, edition or language). |
-| 25 | Setup reported an error (see logs). |
+| 23 | ISO download/copy failed, timed out, or the link has expired. |
+| 24 | ISO doesn't match the device (build, edition, architecture or language). |
+| 25 | Setup or the compatibility scan reported an error (see logs). |
 | 26 | No ISO configured for the device's base language. |
+| 27 | ISO integrity failure: hash missing or mismatched, or setup.exe signature invalid. |
+| 28 | Another repair or Windows Setup is already running on the device. |
+| 29 | A restart is pending: restart and run again, or use `-IgnorePendingRestart`. |
+| 30 | Setup timed out and was stopped. Nothing was applied; the ISO is kept for a re-run. |
+| 31 | `-Verify`: repair not completed, or the device isn't healthy (see log). |
+| 32 | Invalid parameters. |
 
 ### Logs
 
 - Script log: `C:\ProgramData\ComponentStoreRepair\InPlaceRepair-<timestamp>.log`
-- Setup logs (copied on failure): `C:\ProgramData\ComponentStoreRepair\SetupLogs`
+- Setup logs (copied by setup): `C:\ProgramData\ComponentStoreRepair\SetupLogs`
 - Live setup log: `C:\$WINDOWS.~BT\Sources\Panther\setupact.log`
+
+## How long it takes
+
+In testing, the download of an 8–9 GB ISO took 2–10 minutes on a fast connection. **Setup took almost 3 hours before the restart**, with most of that time spent between 90% and 100% while it carries over apps and settings. The restart then takes another 30–60 minutes ("Working on updates", several restarts).
+
+**Set your RMM script timeout to at least 5 hours.** The script's own timeouts stop things cleanly before the RMM kills the job without logging anything.
+
+## What's kept after the repair
+
+- **Your data and setup:** user files, installed apps, user accounts and settings.
+- **Device identity:** domain or Entra join, Group Policy, cached sign-ins, certificates, BitLocker (with the same recovery key), and the RMM agent with its device ID.
+
+Occasionally Windows Hello needs setting up again, some Windows settings (default apps, privacy choices) reset, or optional features need re-enabling. `C:\Windows.old` (20–30 GB) is kept for 10 days so you can roll back from Settings > System > Recovery.
 
 ## Rollout tips
 
-- **Pilot first.** Run `-CheckOnly` everywhere, then the real thing on 2–3 devices. Restart them and confirm the update installs before doing the rest.
-- **Restart devices before running.** A pending restart can stop setup from starting.
-- **Set a long timeout.** Allow at least 2.5 hours in your RMM: the download plus setup's first phase run inside the script.
+- **Pilot first.** Run `-CheckOnly` everywhere, then the full run on 2–3 devices. Restart them and run `-Verify` before doing the rest.
 - **Stagger the runs.** Each device downloads an 8–9 GB ISO, so don't run them all at once.
-- **Expect a long restart.** After the restart, the device shows "Working on updates" for 30–60 minutes with several restarts. Warn users or schedule it out of hours.
+- **Warn users or schedule out of hours.** The device stays usable while setup runs, but it's slow, and the restart takes up to an hour.
 - **BITS in an elevated console.** BITS can fail with `0x800704DD`. The script falls back to a direct download automatically, and BITS works normally under SYSTEM.
-- **Windows.old.** After the upgrade, `C:\Windows.old` (20–30 GB) is kept for 10 days for rollback, then removed automatically.
 
 ## Disclaimer
 

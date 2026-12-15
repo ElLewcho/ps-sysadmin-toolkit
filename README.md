@@ -7,14 +7,15 @@ PowerShell scripts for Windows endpoint repair and management, written to run at
 | Script | What it does |
 |---|---|
 | [Repair-ComponentStore](scripts/Repair-ComponentStore/) | Repairs the Windows component store with DISM, then retries a failed update. Try this first for `0x800f081f` update failures. |
-| [Invoke-InPlaceRepair](scripts/Invoke-InPlaceRepair/) | Silent in-place upgrade (keeps apps, files and settings) for devices where DISM can't fix the component store. Picks the right ISO per language, shows progress, and cleans up after itself. |
+| [Invoke-InPlaceRepair](scripts/Invoke-InPlaceRepair/) | Silent in-place upgrade (keeps apps, files and settings) for devices where DISM can't fix the component store. Verifies the ISO (SHA-256 and signature), only uses media that matches the device, shows progress, has hard timeouts, and checks the result after the restart. |
 
 Each script's folder has a README with usage, parameters and exit codes.
 
 ## Fixing updates that keep failing with 0x800f081f
 
 1. Run **Repair-ComponentStore** with the failing KB.
-2. If it exits with `2` or `4`, run **Invoke-InPlaceRepair** with a matching Windows ISO.
+2. If it exits with `2` or `4`, run **Invoke-InPlaceRepair** with a matching Windows ISO and its SHA-256 hash.
+3. Restart, then run **Invoke-InPlaceRepair -Verify** to confirm the repair worked.
 
 ## Requirements
 
