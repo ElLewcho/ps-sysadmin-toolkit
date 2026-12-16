@@ -51,6 +51,8 @@ These are lessons from a test device that got stuck in a WinRE "Windows Rollback
 - **From a folder, not the mounted ISO.** The script copies the ISO's contents to `C:\ProgramData\ComponentStoreRepair\Media` and runs setup from there. With an ISO mounted (it counts as a DVD), BitLocker refused to reseal to the TPM during setup (`0x80310030`, bootable media detected). The folder is deleted once setup finishes.
 - **BitLocker suspended first.** The script suspends BitLocker for 3 restarts before setup runs, rather than relying on setup to do it, and resumes it straight away if setup fails. It resumes on its own after the third restart; `-Verify` checks it's back on.
 - **Windows Update paused.** On the same test device, Windows Update started its own setup run (`/Product Client /Install`) a few hours after the repair had staged. That replaced the staged repair, since there's only one `C:\$WINDOWS.~BT`, and the user's restart then interrupted it, so it rolled back. The script now pauses Windows Update (`-PauseUpdatesDays`, default 2) before setup runs. `-Verify`, or a failed run, puts the previous pause settings back. Policies that manage Windows Update (WSUS, Windows Update for Business, RMM patching) can override the pause, so **exclude the device from RMM patching during the repair** too.
+- **The check after the restart runs by itself.** Once setup has staged, the script copies itself to `C:\ProgramData\ComponentStoreRepair`, locks that folder down to SYSTEM and Administrators, and registers a SYSTEM scheduled task, `InPlaceRepair-Verify`. That task runs `-Verify -FixBootMenu` 10 minutes after Windows next starts, then deletes itself. If the repair rolled back, the task also removes setup's leftover boot entries, so the device can't get stuck in WinRE. Turn this off with `-NoAutoVerify`.
+- **Results in your RMM.** Pass `-CustomField <name>` to write each result (exit code and message) to a NinjaOne text custom field through `ninjarmm-cli`, including the result of the check after the restart. Give the field **Automation: Write** access.
 - **The script restarts the device, not the user.** With `-Reboot`, it schedules a forced restart after a warning (`-RebootDelayMinutes`, default 10). Without `-Reboot`, users must choose **Restart**, not Shut down, and click **Restart anyway** if apps block it. Otherwise the repair can be interrupted and BitLocker stays suspended until they do.
 - **64-bit only.** If a 32-bit RMM agent starts it, the script relaunches itself in 64-bit PowerShell.
 
@@ -80,13 +82,13 @@ Microsoft's download links expire after 24 hours. For a rollout that takes longe
 .\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -CompatScanOnly
 ```
 
-**3. Run the repair:**
+**3. Run the repair.** For a fully hands-off run, add `-Reboot`, and add `-CustomField` to see the results in NinjaOne:
 
 ```powershell
-.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -MinVersion 26100.4351
+.\Invoke-InPlaceRepair.ps1 -IsoSource '\\server\share\Win11_en-us.iso' -IsoSha256 '<sha256>' -MinVersion 26100.4351 -Reboot -CustomField inPlaceRepairStatus
 ```
 
-**4. Restart the device, then verify:**
+**4. After the restart, check it worked.** This runs by itself (the `InPlaceRepair-Verify` task), but you can also run it by hand:
 
 ```powershell
 .\Invoke-InPlaceRepair.ps1 -Verify -MinVersion 26100.4351
@@ -122,6 +124,9 @@ The same thing as single strings, for RMM tools that only pass text parameters:
 | `-CheckOnly` / `-CompatScanOnly` / `-Verify` / `-RepairBootMenu` | Modes; see above. Use one at a time. |
 | `-Force` | Run even if no `0x800f081f` staging failures are found. |
 | `-Reboot` | Restart the device once setup is staged (forced, after a warning). Recommended. |
+| `-NoAutoVerify` | Don't register the task that runs `-Verify` after the restart. |
+| `-FixBootMenu` | With `-Verify`: remove leftover Windows Setup boot entries if a repair rolled back. The task uses this. |
+| `-CustomField` | NinjaOne text custom field to write each result to, e.g. `inPlaceRepairStatus`. |
 | `-PauseUpdatesDays` | Pause Windows Update for this many days during the repair (default 2, 0 = don't). `-Verify` lifts it. |
 | `-RebootDelayMinutes` | With `-Reboot`, how long to warn the user first. Default 10; 0 restarts straight away. |
 

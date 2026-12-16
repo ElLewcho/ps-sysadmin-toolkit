@@ -114,6 +114,23 @@
     Windows Update (WSUS, Windows Update for Business, RMM patching) may override
     it: exclude the device from RMM patching during the repair too.
 
+.PARAMETER NoAutoVerify
+    Don't register the post-restart check. By default, once setup has staged,
+    the script copies itself to C:\ProgramData\ComponentStoreRepair and
+    registers a SYSTEM scheduled task ("InPlaceRepair-Verify") that runs
+    -Verify -FixBootMenu 10 minutes after Windows next starts, then deletes
+    itself. If the repair rolled back, the same task cleans up the boot menu.
+
+.PARAMETER FixBootMenu
+    With -Verify: if Windows Setup entries are left in the boot menu (and no
+    repair is waiting for its restart), remove them, as -RepairBootMenu does.
+
+.PARAMETER CustomField
+    Name of a NinjaOne text custom field to write each result to, e.g.
+    inPlaceRepairStatus, via ninjarmm-cli. Give the field "Automation: Write"
+    access in NinjaOne. Works from the scheduled task too, so the post-restart
+    result shows up in NinjaOne without anyone running anything.
+
 .PARAMETER RebootDelayMinutes
     With -Reboot, how long to warn the signed-in user before restarting.
     Default 10. 0 restarts straight away.
@@ -168,7 +185,10 @@ param(
     [switch]$Force,
     [switch]$Reboot,
     [ValidateRange(0, 1440)] [int]$RebootDelayMinutes = 10,
-    [ValidateRange(0, 7)] [int]$PauseUpdatesDays = 2
+    [ValidateRange(0, 7)] [int]$PauseUpdatesDays = 2,
+    [switch]$NoAutoVerify,
+    [switch]$FixBootMenu,
+    [string]$CustomField
 )
 
 # --- Relaunch in 64-bit PowerShell if a 32-bit RMM agent started us -----------
@@ -214,10 +234,21 @@ function Write-Log {
     Add-Content -Path $logFile -Value $line
 }
 
+# Writes a one-line result to a NinjaOne custom field, if -CustomField was given.
+function Set-NinjaField {
+    param([string]$Value)
+    if (-not $CustomField) { return }
+    $cli = Join-Path $env:ProgramData 'NinjaRMMAgent\ninjarmm-cli.exe'
+    if (-not (Test-Path $cli)) { Write-Log "Note: ninjarmm-cli.exe not found; can't write custom field '$CustomField'."; return }
+    if ($Value.Length -gt 900) { $Value = $Value.Substring(0, 900) + '...' }
+    try { $null = & $cli set $CustomField $Value 2>&1 } catch { Write-Log "Couldn't write custom field '$CustomField': $($_.Exception.Message)" }
+}
+
 function Exit-With {
     param([int]$Code, [string]$Message)
     Write-Log $Message
     Write-Log "Exit code $Code"
+    Set-NinjaField ("{0:yyyy-MM-dd HH:mm} exit {1}: {2}" -f (Get-Date), $Code, $Message)
     if ($script:Mutex) { try { $script:Mutex.ReleaseMutex() } catch { } }
     exit $Code
 }
@@ -478,6 +509,38 @@ function Restore-WindowsUpdatePause {
     }
 }
 
+# --- Post-restart check (scheduled task) ---
+$script:VerifyTaskName = 'InPlaceRepair-Verify'
+
+# Copies this script to the work folder (locked down to SYSTEM/Administrators, since
+# SYSTEM will run it) and registers a task that runs -Verify after the next start.
+function Register-VerifyTask {
+    $dest = Join-Path $workDir 'Invoke-InPlaceRepair.ps1'
+    if (-not $PSCommandPath) { throw "can't find this script's own path to copy it" }
+    if ((Resolve-Path $PSCommandPath).Path -ne $dest) { Copy-Item -LiteralPath $PSCommandPath -Destination $dest -Force }
+    # Only SYSTEM and Administrators may change the folder, so nobody can swap the script out.
+    $acl = (& icacls.exe $workDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "couldn't lock down $workDir`: $acl" }
+
+    $taskArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$dest`" -Verify -FixBootMenu"
+    if ($MinVersion)  { $taskArgs += " -MinVersion $MinVersion" }
+    if ($CustomField) { $taskArgs += " -CustomField `"$CustomField`"" }
+    $action    = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument $taskArgs
+    $trigger   = New-ScheduledTaskTrigger -AtStartup
+    $trigger.Delay = 'PT10M'   # let Windows settle after the upgrade
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+    Register-ScheduledTask -TaskName $script:VerifyTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
+        -Description 'Checks the in-place repair after the restart (Invoke-InPlaceRepair -Verify), then deletes itself.' -Force | Out-Null
+}
+
+function Unregister-VerifyTask {
+    if (Get-ScheduledTask -TaskName $script:VerifyTaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $script:VerifyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Log 'Removed the post-restart check task (its job is done).'
+    }
+}
+
 function Get-OsBitLocker {
     if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) { return $null }
     try { return Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop } catch { return $null }
@@ -597,6 +660,7 @@ if ($Verify) {
     $problems = @()
     $state = $null
     if (Test-Path $stateFile) { $state = Get-Content $stateFile -Raw | ConvertFrom-Json }
+    if (-not $minVer -and $state -and $state.MinVersion) { $minVer = [version]$state.MinVersion }
     $osInfo      = Get-CimInstance Win32_OperatingSystem
     $installDate = $osInfo.InstallDate
     $lastBoot    = $osInfo.LastBootUpTime
@@ -624,6 +688,10 @@ if ($Verify) {
         $leftover = Get-SetupBootEntries
         if ($leftover.Count -eq 0) { Write-Log 'OK: no leftover Windows Setup entries in the boot menu.' }
         elseif ($awaitingRestart) { Write-Log "Note: $($leftover.Count) Windows Setup boot entries are present; that's expected until the restart." }
+        elseif ($FixBootMenu -and -not (Get-Process -Name SetupHost, SetupPrep -ErrorAction SilentlyContinue)) {
+            try { $n = Repair-BootMenu; Write-Log "Fixed: removed $n leftover Windows Setup boot entries." }
+            catch { $problems += "The boot menu still has Windows Setup entries and removing them failed: $($_.Exception.Message). Run -RepairBootMenu." }
+        }
         else { $problems += "The boot menu still has $($leftover.Count) Windows Setup entries from the repair attempt; the device may start into a WinRE 'Windows Rollback' loop. Run this script with -RepairBootMenu." }
     } catch { Write-Log "Couldn't read the boot menu: $($_.Exception.Message)" }
 
@@ -680,12 +748,15 @@ if ($Verify) {
 
     if (Test-RebootPending) { Write-Log 'Note: a restart is pending (often normal straight after an upgrade).' }
 
+    # The post-restart task has done its job once the device has restarted (pass or fail).
+    if (-not $awaitingRestart) { Unregister-VerifyTask }
+
     if ($problems.Count -gt 0) {
         $problems | ForEach-Object { Write-Log "PROBLEM: $_" }
-        Exit-With 31 'Verification found problems (see above).'
+        Exit-With 31 ('Verification found problems: ' + ($problems -join ' | '))
     }
     if (Test-Path $stateFile) { Remove-Item $stateFile -Force -ErrorAction SilentlyContinue }
-    Exit-With 14 'Verification passed.'
+    Exit-With 14 "Verification passed: repair completed, now on build $current."
 }
 
 # --- Eligibility --------------------------------------------------------------------
@@ -983,8 +1054,18 @@ Write-Log "setup.exe exit code $code ($hex)"
 # setup.exe returns 0 on success, or 3 when it's staged and waiting for a restart.
 if ($code -in 0, 3) {
     @{ StagedAt = (Get-Date).ToString('o'); BuildBefore = "$current"; Iso = $isoName; BitLockerSuspended = $blSuspended
-       UpdatesPaused = $wuPaused; PreviousUpdatePause = $wuSaved } |
+       UpdatesPaused = $wuPaused; PreviousUpdatePause = $wuSaved; MinVersion = $MinVersion } |
         ConvertTo-Json -Depth 3 | Set-Content -Path $stateFile
+    $next = 'After the restart, run this script with -Verify to confirm the repair.'
+    if (-not $NoAutoVerify) {
+        try {
+            Register-VerifyTask
+            $next = "The '$script:VerifyTaskName' task will run -Verify automatically 10 minutes after Windows is back$(if ($CustomField) { " and write the result to custom field '$CustomField'" }), then delete itself."
+            Write-Log "Registered the post-restart check task '$script:VerifyTaskName'."
+        } catch {
+            Write-Log "WARNING: couldn't register the post-restart check ($($_.Exception.Message)). Run -Verify manually after the restart."
+        }
+    }
     try {
         $isoGB = [math]::Round((Get-Item $isoPath).Length / 1GB, 1)
         Remove-Item -Path $isoPath, $isoMarker -Force -ErrorAction Stop
@@ -992,7 +1073,6 @@ if ($code -in 0, 3) {
     } catch {
         Write-Log "WARNING: couldn't delete the ISO at $isoPath ($($_.Exception.Message)). Delete it manually to free about 8-9 GB."
     }
-    $next = 'After the restart, run this script with -Verify to confirm the repair.'
     if ($Reboot) {
         $msg = "IT maintenance: this PC will restart in $RebootDelayMinutes minute(s) to finish a Windows repair. Please save your work. After the restart the repair takes 30-60 minutes; leave the PC plugged in and don't turn it off."
         $out = (& shutdown.exe /r /f /t ($RebootDelayMinutes * 60) /d p:4:1 /c $msg 2>&1 | Out-String).Trim()
