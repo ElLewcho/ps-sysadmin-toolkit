@@ -27,13 +27,15 @@ The script decides from the **`0x800f081f` staging failure in the Setup event lo
 | `-CheckOnly` | Reports whether the device qualifies and the ISO settings are valid. Downloads nothing, changes nothing. |
 | `-CompatScanOnly` | Downloads and verifies the ISO, then runs setup's compatibility scan (`/compat scanonly`). The verified ISO stays cached for the real run. |
 | *(default)* | Downloads and verifies the ISO, then runs the silent in-place upgrade. |
-| `-Verify` | Run **after the restart**: confirms the upgrade completed, the target build was reached, there are no new `0x800f081f` failures, the component store is healthy, and the domain trust works. |
+| `-Verify` | Run **after the restart**: confirms the upgrade completed (or tells you it rolled back), lifts the Windows Update pause, the target build was reached, there are no new `0x800f081f` failures, the component store is healthy, the domain trust works, no Windows Setup entries are left in the boot menu, and BitLocker is back on. |
+| `-RepairBootMenu` | Removes Windows Setup entries left in the boot menu by a failed or interrupted attempt, and makes the running Windows the default again. Backs up the boot configuration first. See [If a device gets stuck in WinRE](#if-a-device-gets-stuck-in-winre-windows-rollback-loop). |
 
 ## Safety checks
 
 Before setup runs, the script checks all of the following:
 
-- **One run at a time.** A system-wide lock means a second run exits straight away (also if Windows Setup is already running).
+- **One run at a time.** A system-wide lock means a second run exits straight away (also if Windows Setup is already running, or a repair is staged and waiting for its restart).
+- **Clean boot menu.** It refuses to run while Windows Setup entries from an earlier attempt are still in the boot menu.
 - **Needs the repair.** It skips devices already at `-MinVersion` and devices without `0x800f081f` staging failures (unless `-Force`).
 - **No pending restart.** It skips the device until it has restarted (unless `-IgnorePendingRestart`).
 - **Secure source.** Only HTTPS URLs or UNC paths are accepted; plain HTTP is refused, including HTTPS links that redirect to HTTP.
@@ -41,6 +43,15 @@ Before setup runs, the script checks all of the following:
 - **Matching media.** The ISO's build, edition, architecture (x64/ARM64) and base language must match the device. A **newer build** is refused unless you pass `-AllowFeatureUpgrade`, because that's a feature upgrade, not a repair. A newer update revision on the same build is fine.
 - **Hard timeouts.** The download (default 120 min) and setup (default 240 min) are stopped cleanly if they run over. Stopping setup before the restart is safe, since nothing has been applied to the running Windows yet.
 - **No surprise restarts.** It never restarts the device unless you pass `-Reboot`.
+
+## How setup is run
+
+These are lessons from a test device that got stuck in a WinRE "Windows Rollback" loop:
+
+- **From a folder, not the mounted ISO.** The script copies the ISO's contents to `C:\ProgramData\ComponentStoreRepair\Media` and runs setup from there. With an ISO mounted (it counts as a DVD), BitLocker refused to reseal to the TPM during setup (`0x80310030`, bootable media detected). The folder is deleted once setup finishes.
+- **BitLocker suspended first.** The script suspends BitLocker for 3 restarts before setup runs, rather than relying on setup to do it, and resumes it straight away if setup fails. It resumes on its own after the third restart; `-Verify` checks it's back on.
+- **Windows Update paused.** On the same test device, Windows Update started its own setup run (`/Product Client /Install`) a few hours after the repair had staged. That replaced the staged repair, since there's only one `C:\$WINDOWS.~BT`, and the user's restart then interrupted it, so it rolled back. The script now pauses Windows Update (`-PauseUpdatesDays`, default 2) before setup runs. `-Verify`, or a failed run, puts the previous pause settings back. Policies that manage Windows Update (WSUS, Windows Update for Business, RMM patching) can override the pause, so **exclude the device from RMM patching during the repair** too.
+- **The script restarts the device, not the user.** With `-Reboot`, it schedules a forced restart after a warning (`-RebootDelayMinutes`, default 10). Without `-Reboot`, users must choose **Restart**, not Shut down, and click **Restart anyway** if apps block it. Otherwise the repair can be interrupted and BitLocker stays suspended until they do.
 - **64-bit only.** If a 32-bit RMM agent starts it, the script relaunches itself in 64-bit PowerShell.
 
 ## Requirements
@@ -108,33 +119,39 @@ The same thing as single strings, for RMM tools that only pass text parameters:
 | `-IgnorePendingRestart` | Run even if a restart is pending. |
 | `-DownloadTimeoutMinutes` | Abort the download after this long. Default 120. |
 | `-SetupTimeoutMinutes` | Stop setup after this long. Default 240. |
-| `-CheckOnly` / `-CompatScanOnly` / `-Verify` | Modes; see above. Use one at a time. |
+| `-CheckOnly` / `-CompatScanOnly` / `-Verify` / `-RepairBootMenu` | Modes; see above. Use one at a time. |
 | `-Force` | Run even if no `0x800f081f` staging failures are found. |
-| `-Reboot` | Let setup restart the device automatically. |
+| `-Reboot` | Restart the device once setup is staged (forced, after a warning). Recommended. |
+| `-PauseUpdatesDays` | Pause Windows Update for this many days during the repair (default 2, 0 = don't). `-Verify` lifts it. |
+| `-RebootDelayMinutes` | With `-Reboot`, how long to warn the user first. Default 10; 0 restarts straight away. |
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Setup staged. Restart to finish (automatic with `-Reboot`), then run `-Verify`. |
+| 0 | Setup staged. Restart to finish (scheduled automatically with `-Reboot`), then run `-Verify`. |
 | 10 | Skipped: already at or above `-MinVersion`. |
 | 11 | Skipped: no `0x800f081f` staging failures found (use `-Force` to override). |
 | 12 | `-CheckOnly`: device qualifies, nothing done. |
 | 13 | `-CompatScanOnly`: no compatibility problems found. |
 | 14 | `-Verify`: repair completed and device is healthy. |
+| 15 | `-RepairBootMenu`: leftover entries removed, or there were none. |
 | 20 | Not running as administrator/SYSTEM. |
-| 21 | Less than 30 GB free. |
+| 21 | Less than 40 GB free. |
 | 22 | On battery. |
-| 23 | ISO download/copy failed, timed out, or the link has expired. |
-| 24 | ISO doesn't match the device (build, edition, architecture or language). |
+| 23 | ISO download failed, timed out, or the link has expired. |
+| 24 | Copying the ISO's contents failed, or the ISO doesn't match the device (build, edition, architecture or language). |
 | 25 | Setup or the compatibility scan reported an error (see logs). |
 | 26 | No ISO configured for the device's base language. |
 | 27 | ISO integrity failure: hash missing or mismatched, or setup.exe signature invalid. |
-| 28 | Another repair or Windows Setup is already running on the device. |
+| 28 | Another repair or Windows Setup is already running, or a repair is staged and waiting for its restart. |
 | 29 | A restart is pending: restart and run again, or use `-IgnorePendingRestart`. |
 | 30 | Setup timed out and was stopped. Nothing was applied; the ISO is kept for a re-run. |
 | 31 | `-Verify`: repair not completed, or the device isn't healthy (see log). |
 | 32 | Invalid parameters. |
+| 33 | Leftover Windows Setup entries in the boot menu: run `-RepairBootMenu`, restart, then try again. |
+| 34 | BitLocker couldn't be suspended. |
+| 35 | `-RepairBootMenu` failed, or refused because setup is running or a repair is waiting for its restart. |
 
 ### Logs
 
@@ -146,7 +163,7 @@ The same thing as single strings, for RMM tools that only pass text parameters:
 
 In testing, the download of an 8–9 GB ISO took 2–10 minutes on a fast connection. **Setup took almost 3 hours before the restart**, with most of that time spent between 90% and 100% while it carries over apps and settings. The restart then takes another 30–60 minutes ("Working on updates", several restarts).
 
-**Set your RMM script timeout to at least 5 hours.** The script's own timeouts stop things cleanly before the RMM kills the job without logging anything.
+Copying the ISO's contents to a folder adds a few minutes. **Set your RMM script timeout to at least 5 hours.** The script's own timeouts stop things cleanly before the RMM kills the job without logging anything.
 
 ## What's kept after the repair
 
@@ -155,11 +172,22 @@ In testing, the download of an 8–9 GB ISO took 2–10 minutes on a fast connec
 
 Occasionally Windows Hello needs setting up again, some Windows settings (default apps, privacy choices) reset, or optional features need re-enabling. `C:\Windows.old` (20–30 GB) is kept for 10 days so you can roll back from Settings > System > Recovery.
 
+## If a device gets stuck in WinRE ("Windows Rollback" loop)
+
+If the repair fails and the device then starts into **Choose your keyboard layout > Continue to Windows Rollback** over and over, setup's own entries are still the default in the boot menu. The original Windows is normally untouched.
+
+1. At the boot menu (or from WinRE: **Use another operating system**), pick the **Windows 11** entry that starts normally. The other one goes back to WinRE.
+2. Once signed in, run `.\Invoke-InPlaceRepair.ps1 -RepairBootMenu` as administrator. It backs up the boot configuration, makes the running Windows the default and deletes setup's entries.
+3. Restart and check it starts straight into Windows. Have the BitLocker recovery key to hand.
+4. Free the space with Disk Cleanup > **Clean up system files** > **Temporary Windows installation files**.
+
 ## Rollout tips
 
 - **Pilot first.** Run `-CheckOnly` everywhere, then the full run on 2–3 devices. Restart them and run `-Verify` before doing the rest.
+- **Keep RMM patching away from devices being repaired.** Exclude them from the patch policy until `-Verify` passes, so a patch scan can't wake Windows Update mid-repair.
 - **Stagger the runs.** Each device downloads an 8–9 GB ISO, so don't run them all at once.
-- **Warn users or schedule out of hours.** The device stays usable while setup runs, but it's slow, and the restart takes up to an hour.
+- **Warn users or schedule out of hours.** The device stays usable while setup runs, but it's slow, and the restart takes up to an hour. Use `-Reboot` so the restart happens straight after staging.
+- **Check for BitLocker trouble first.** Devices logging BitLocker event 24641 ("unexpected error ... volume master key during restart") at every start may already have a TPM problem. Pilot on one of those before the rest.
 - **BITS in an elevated console.** BITS can fail with `0x800704DD`. The script falls back to a direct download automatically, and BITS works normally under SYSTEM.
 
 ## Disclaimer

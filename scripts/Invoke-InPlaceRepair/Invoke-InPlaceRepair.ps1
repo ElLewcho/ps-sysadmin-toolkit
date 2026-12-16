@@ -12,10 +12,29 @@
       -CompatScanOnly  Download + verify the ISO and run setup's compatibility
                        scan only. Leaves the verified ISO cached for the real run.
       -Verify          After the restart: confirm the repair completed and the
-                       device is healthy.
+                       device is healthy (including the boot menu and BitLocker).
+      -RepairBootMenu  Remove Windows Setup entries left in the boot menu by a
+                       failed or interrupted attempt (they can cause a WinRE
+                       "Windows Rollback" loop). Backs up the boot configuration first.
+
+    How setup is run:
+      - From a copy of the ISO's contents in a folder, not from the mounted ISO.
+        With a "DVD" attached, BitLocker can refuse to reseal to the TPM
+        (0x80310030, bootable media detected), which left a test device stuck
+        in a WinRE "Windows Rollback" loop.
+      - BitLocker is suspended for 3 restarts first, and resumed if setup fails.
+      - Windows Update is paused (-PauseUpdatesDays, default 2) so it can't start
+        its own setup run on top of the staged repair. On a test device Windows
+        Update did exactly that hours after staging, replacing the repair; the
+        user's restart then interrupted it and it rolled back. -Verify (or a
+        failed run) puts the previous pause settings back.
+      - With -Reboot, the script restarts the device itself after a warning
+        (forced, so open apps can't block it), instead of relying on users.
 
     Safety checks before setup runs:
-      - Only one run at a time (system-wide lock; also exits if setup is running).
+      - Only one run at a time (system-wide lock; also exits if setup is running
+        or a repair is already staged and waiting for a restart).
+      - Refuses to run while the boot menu has leftover Windows Setup entries.
       - Skips devices already patched (-MinVersion) or without 0x800f081f
         staging failures (override with -Force).
       - Skips devices with a pending restart (override with -IgnorePendingRestart).
@@ -77,34 +96,58 @@
 .PARAMETER Force
     Run even if the device doesn't show the 0x800f081f staging failure.
 
+.PARAMETER RepairBootMenu
+    Remove leftover Windows Setup boot entries and make the running Windows the
+    default again. Refuses while setup is running or a repair is staged and
+    waiting for its restart.
+
 .PARAMETER Reboot
-    Let setup restart the device automatically when it's ready.
+    Restart the device once setup is staged, after -RebootDelayMinutes. The
+    restart is forced so open apps can't cancel it. Recommended: without it,
+    BitLocker stays suspended until the user restarts, and a user who picks
+    "Shut down" instead of "Restart" can interrupt the repair.
+
+.PARAMETER PauseUpdatesDays
+    Pause Windows Update for this many days while setup runs and until the
+    restart (the same as Settings > Windows Update > Pause). Default 2; 0 turns
+    it off. -Verify lifts the pause once the repair is done. Policies that manage
+    Windows Update (WSUS, Windows Update for Business, RMM patching) may override
+    it: exclude the device from RMM patching during the repair too.
+
+.PARAMETER RebootDelayMinutes
+    With -Reboot, how long to warn the signed-in user before restarting.
+    Default 10. 0 restarts straight away.
 
 .NOTES
-    Allow an RMM script timeout of at least 5 hours (download + up to
+    Allow an RMM script timeout of at least 5 hours (download + copy + up to
     -SetupTimeoutMinutes for setup). Windows PowerShell 5.1. Relaunches itself
     in 64-bit PowerShell if started from a 32-bit RMM agent.
 
     Exit codes:
-      0   Setup staged; restart to finish (automatic with -Reboot)
+      0   Setup staged; restart to finish (scheduled automatically with -Reboot)
       10  Skipped: already at or above -MinVersion
       11  Skipped: no 0x800f081f staging failures found (use -Force)
       12  -CheckOnly: device qualifies, nothing done
       13  -CompatScanOnly: no compatibility problems found
       14  -Verify: repair completed and device is healthy
+      15  -RepairBootMenu: boot menu cleaned up (or was already clean)
       20  Not running as administrator/SYSTEM
       21  Not enough free disk space
       22  On battery
-      23  ISO download/copy failed, timed out, or link expired
-      24  ISO doesn't match this device (build, edition, architecture or language)
+      23  ISO download failed, timed out, or link expired
+      24  Copying the ISO's contents failed, or the ISO doesn't match this device
+          (build, edition, architecture or language)
       25  Setup reported an error (see log and SetupLogs folder)
       26  No ISO configured for this device's base language
       27  ISO integrity failure: hash missing/mismatched, or setup.exe signature invalid
-      28  Another repair is already running on this device
+      28  Another repair is already running, or one is staged and waiting for a restart
       29  A restart is pending; restart and run again (or -IgnorePendingRestart)
       30  Setup timed out and was stopped
       31  -Verify: repair not completed or device not healthy (see log)
       32  Invalid parameters
+      33  Leftover Windows Setup entries in the boot menu; run -RepairBootMenu first
+      34  BitLocker couldn't be suspended
+      35  -RepairBootMenu failed or refused (see log)
     Log: C:\ProgramData\ComponentStoreRepair\InPlaceRepair-<timestamp>.log
 #>
 [CmdletBinding()]
@@ -121,8 +164,11 @@ param(
     [switch]$CheckOnly,
     [switch]$CompatScanOnly,
     [switch]$Verify,
+    [switch]$RepairBootMenu,
     [switch]$Force,
-    [switch]$Reboot
+    [switch]$Reboot,
+    [ValidateRange(0, 1440)] [int]$RebootDelayMinutes = 10,
+    [ValidateRange(0, 7)] [int]$PauseUpdatesDays = 2
 )
 
 # --- Relaunch in 64-bit PowerShell if a 32-bit RMM agent started us -----------
@@ -371,13 +417,144 @@ function Invoke-SetupWithProgress {
     return $p.ExitCode
 }
 
+# Copies the mounted ISO's contents to a folder with progress lines.
+function Copy-MediaWithProgress {
+    param([string]$From, [string]$To, [long]$TotalBytes, [int]$ReportSeconds = 15)
+    if (Test-Path $To) { Remove-Item $To -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $To -Force
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    # "X:\." rather than "X:\": a trailing backslash before a quote escapes the quote.
+    $rcArgs = @("`"$From\.`"", "`"$To`"", '/E', '/R:2', '/W:5', '/NP', '/NFL', '/NDL', '/NJH', '/NJS')
+    $p = Start-Process -FilePath 'robocopy.exe' -ArgumentList $rcArgs -PassThru -WindowStyle Hidden
+    $null = $p.Handle
+    while (-not $p.WaitForExit($ReportSeconds * 1000)) {
+        $done = [long](Get-ChildItem -LiteralPath $To -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        if ($TotalBytes -gt 0) {
+            Write-Log ("Copying ISO contents: {0}% ({1:N0} of {2:N0} MB) [{3}]" -f [math]::Round([math]::Min($done / $TotalBytes, 1) * 100, 1), ($done / 1MB), ($TotalBytes / 1MB), (Format-Elapsed $sw.Elapsed))
+        } else {
+            Write-Log ("Copying ISO contents: {0:N0} MB so far [{1}]" -f ($done / 1MB), (Format-Elapsed $sw.Elapsed))
+        }
+    }
+    if ($p.ExitCode -ge 8) { throw "robocopy failed with exit code $($p.ExitCode)." }
+    Write-Log ("Copied the ISO contents in {0}." -f (Format-Elapsed $sw.Elapsed))
+}
+
+# --- Windows Update pause helpers ---
+# The same values Settings > Windows Update > Pause writes. Saved first so they can be put back.
+$script:WuPauseKey   = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+$script:WuPauseNames = @('PauseUpdatesStartTime', 'PauseUpdatesExpiryTime',
+                         'PauseFeatureUpdatesStartTime', 'PauseFeatureUpdatesEndTime',
+                         'PauseQualityUpdatesStartTime', 'PauseQualityUpdatesEndTime')
+
+function Get-WuPauseSettings {
+    $saved = @{}
+    $props = Get-ItemProperty -Path $script:WuPauseKey -ErrorAction SilentlyContinue
+    foreach ($n in $script:WuPauseNames) { $saved[$n] = if ($props -and $null -ne $props.$n) { [string]$props.$n } else { $null } }
+    return $saved
+}
+
+# Returns the expiry time it set, or $null if it couldn't pause.
+function Suspend-WindowsUpdate {
+    param([int]$Days)
+    $start = (Get-Date).ToUniversalTime()
+    $end   = $start.AddDays($Days)
+    $fmt   = 'yyyy-MM-ddTHH:mm:ssZ'
+    $null  = New-Item -Path $script:WuPauseKey -Force -ErrorAction Stop
+    foreach ($pair in @(@('PauseUpdatesStartTime', $start), @('PauseUpdatesExpiryTime', $end),
+                        @('PauseFeatureUpdatesStartTime', $start), @('PauseFeatureUpdatesEndTime', $end),
+                        @('PauseQualityUpdatesStartTime', $start), @('PauseQualityUpdatesEndTime', $end))) {
+        Set-ItemProperty -Path $script:WuPauseKey -Name $pair[0] -Value $pair[1].ToString($fmt) -Type String -ErrorAction Stop
+    }
+    return $end
+}
+
+# Puts back the pause settings saved before the run (removes ours if there were none).
+function Restore-WindowsUpdatePause {
+    param($Saved)
+    foreach ($n in $script:WuPauseNames) {
+        $v = if ($Saved -is [hashtable]) { $Saved[$n] } elseif ($Saved) { $Saved.$n } else { $null }
+        if ($null -ne $v -and "$v" -ne '') { Set-ItemProperty -Path $script:WuPauseKey -Name $n -Value ([string]$v) -Type String -ErrorAction SilentlyContinue }
+        else { Remove-ItemProperty -Path $script:WuPauseKey -Name $n -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-OsBitLocker {
+    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) { return $null }
+    try { return Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop } catch { return $null }
+}
+
+# --- Boot menu (BCD) helpers ---
+# bcdedit's labels are translated on non-English Windows, so these rely only on
+# GUIDs and paths. Windows Setup's own entries all reference C:\$WINDOWS.~BT.
+$script:BootMgrIds = @('{9dea862c-5cdd-4e70-acc1-f32b344d4795}', '{a5a30fa2-3d06-4e9f-b5f4-a01df9d1fcba}')
+
+function Get-SetupBootEntries {
+    $raw = (& bcdedit.exe /enum all /v 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "bcdedit /enum failed: $($raw.Trim())" }
+    $entries = @()
+    # Each entry is "<type>", a line of dashes, then its fields; the first GUID is its identifier.
+    foreach ($chunk in (@($raw -split '(?m)^-{5,}\s*$') | Select-Object -Skip 1)) {
+        if ($chunk -notmatch '\{[0-9a-fA-F-]{36}\}') { continue }
+        $id = $Matches[0].ToLowerInvariant()
+        if ($id -in $script:BootMgrIds) { continue }
+        if ($chunk -match '\$WINDOWS\.~BT') { $entries += [pscustomobject]@{ Id = $id; Text = $chunk.Trim() } }
+    }
+    return ,$entries
+}
+
+function Test-StagedAwaitingRestart {
+    if (-not (Test-Path $stateFile)) { return $false }
+    try { $s = Get-Content $stateFile -Raw | ConvertFrom-Json } catch { return $false }
+    return ([datetime]$s.StagedAt -gt (Get-CimInstance Win32_OperatingSystem).LastBootUpTime)
+}
+
+function Invoke-Bcd {
+    param([string[]]$BcdArgs)
+    $out = (& bcdedit.exe @BcdArgs 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "bcdedit $($BcdArgs -join ' ') failed: $out" }
+}
+
+# Makes the running Windows the default again and deletes Windows Setup's entries.
+# Returns how many entries it deleted.
+function Repair-BootMenu {
+    $leftovers = Get-SetupBootEntries
+    if ($leftovers.Count -eq 0) { Write-Log 'Boot menu is clean: no Windows Setup entries.'; return 0 }
+
+    $cur = (& bcdedit.exe /enum '{current}' /v 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $cur -notmatch '\{[0-9a-fA-F-]{36}\}') { throw "Couldn't read the running Windows' boot entry: $($cur.Trim())" }
+    $curId = $Matches[0].ToLowerInvariant()
+    if ($cur -match '\$WINDOWS\.~BT' -or $curId -in $leftovers.Id) { throw 'The running Windows itself boots from $WINDOWS.~BT. Not touching the boot menu.' }
+    $curResume = $null
+    if ($cur -match '(?m)^resumeobject\s+(\{[0-9a-fA-F-]{36}\})') { $curResume = $Matches[1].ToLowerInvariant() }
+
+    foreach ($e in $leftovers) {
+        $desc = ($e.Text -split "`r?`n" | Where-Object { $_ -match '^description\s+' } | Select-Object -First 1) -replace '^description\s+', ''
+        Write-Log ("Found leftover entry {0}{1}" -f $e.Id, $(if ($desc) { " ($desc)" } else { '' }))
+    }
+
+    $backup = Join-Path $workDir ("BCD-backup-{0:yyyyMMdd-HHmmss}" -f (Get-Date))
+    Invoke-Bcd @('/export', $backup)
+    if (-not (Test-Path $backup)) { throw 'BCD backup failed.' }
+    Write-Log "Backed up the boot configuration to $backup (undo with: bcdedit /import `"$backup`")"
+
+    Invoke-Bcd @('/default', $curId)
+    Write-Log "Default boot entry set to the running Windows ($curId)."
+    if ($curResume) { Invoke-Bcd @('/set', '{bootmgr}', 'resumeobject', $curResume) }
+    else { Write-Log "WARNING: couldn't find the running Windows' resume entry; left the boot manager's resume setting as it was." }
+    foreach ($e in $leftovers) { Invoke-Bcd @('/delete', $e.Id, '/f'); Write-Log "Deleted $($e.Id)." }
+
+    $still = Get-SetupBootEntries
+    if ($still.Count -gt 0) { throw "$($still.Count) Windows Setup entries are still there: $($still.Id -join ', ')" }
+    return $leftovers.Count
+}
+
 # --- Preflight ------------------------------------------------------------------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Must run as administrator or SYSTEM.'; exit 20 }
 
-if (@($CheckOnly, $CompatScanOnly, $Verify | Where-Object { $_ }).Count -gt 1) {
-    Write-Host 'Use only one of -CheckOnly, -CompatScanOnly and -Verify.'; exit 32
+if (@($CheckOnly, $CompatScanOnly, $Verify, $RepairBootMenu | Where-Object { $_ }).Count -gt 1) {
+    Write-Host 'Use only one of -CheckOnly, -CompatScanOnly, -Verify and -RepairBootMenu.'; exit 32
 }
 $minVer = $null
 if ($MinVersion) {
@@ -402,25 +579,74 @@ $archCode = [int](Get-CimInstance Win32_Processor | Select-Object -First 1).Arch
 $arch    = Get-ArchName $archCode
 Write-Log ("Device {0}: build {1} ({2}), edition {3}, {4}, base language {5}" -f $env:COMPUTERNAME, $current, $cv.DisplayVersion, $edition, $arch, $langTag)
 
+# --- Boot menu repair mode ---------------------------------------------------------
+if ($RepairBootMenu) {
+    if (Get-Process -Name SetupHost, SetupPrep -ErrorAction SilentlyContinue) {
+        Exit-With 35 'Windows Setup is running right now. Not touching the boot menu.'
+    }
+    if (Test-StagedAwaitingRestart) {
+        Exit-With 35 'A repair is staged and waiting for its restart, and it needs these boot entries. Restart the device to finish it instead.'
+    }
+    try { $n = Repair-BootMenu } catch { Exit-With 35 "Boot menu repair failed: $($_.Exception.Message)" }
+    if ($n -gt 0) { Exit-With 15 "Removed $n leftover Windows Setup boot entries. The device will now start straight into Windows." }
+    Exit-With 15 'Nothing to do: the boot menu has no leftover Windows Setup entries.'
+}
+
 # --- Verify mode (run after the restart) -----------------------------------------
 if ($Verify) {
     $problems = @()
     $state = $null
     if (Test-Path $stateFile) { $state = Get-Content $stateFile -Raw | ConvertFrom-Json }
-    $installDate = (Get-CimInstance Win32_OperatingSystem).InstallDate
+    $osInfo      = Get-CimInstance Win32_OperatingSystem
+    $installDate = $osInfo.InstallDate
+    $lastBoot    = $osInfo.LastBootUpTime
+    $completed   = $false
+    $awaitingRestart = $false
 
     if ($state) {
         $stagedAt = [datetime]$state.StagedAt
-        Write-Log ("Setup was staged {0:yyyy-MM-dd HH:mm} on build {1}. Windows install date is now {2:yyyy-MM-dd HH:mm}." -f $stagedAt, $state.BuildBefore, $installDate)
+        Write-Log ("Setup was staged {0:yyyy-MM-dd HH:mm} on build {1}. Windows install date is now {2:yyyy-MM-dd HH:mm}; last start {3:yyyy-MM-dd HH:mm}." -f $stagedAt, $state.BuildBefore, $installDate, $lastBoot)
         if ($installDate -gt $stagedAt) {
+            $completed = $true
             Write-Log 'OK: the in-place repair completed (Windows install date moved forward).'
-        } elseif (Test-Path 'C:\$WINDOWS.~BT\Sources\Rollback') {
-            $problems += 'Setup rolled back. See C:\$WINDOWS.~BT\Sources\Rollback and setupact.log.'
+        } elseif ($lastBoot -lt $stagedAt) {
+            $awaitingRestart = $true
+            $problems += 'The device has not restarted since setup was staged. Restart it (Restart, not Shut down), then run -Verify again.'
         } else {
-            $problems += 'The repair has not been applied yet. Has the device been restarted since setup finished?'
+            $problems += 'The device has restarted but the repair was not applied: setup rolled back or was interrupted. Logs: C:\$WINDOWS.~BT\Sources\Panther, C:\$WINDOWS.~BT\Sources\Rollback and C:\Windows\Panther\NewOS.'
         }
     } else {
         Write-Log 'No record of a staged repair on this device (state file missing); checking health only.'
+    }
+
+    # Leftover setup entries can make the device start into a WinRE "Windows Rollback" loop.
+    try {
+        $leftover = Get-SetupBootEntries
+        if ($leftover.Count -eq 0) { Write-Log 'OK: no leftover Windows Setup entries in the boot menu.' }
+        elseif ($awaitingRestart) { Write-Log "Note: $($leftover.Count) Windows Setup boot entries are present; that's expected until the restart." }
+        else { $problems += "The boot menu still has $($leftover.Count) Windows Setup entries from the repair attempt; the device may start into a WinRE 'Windows Rollback' loop. Run this script with -RepairBootMenu." }
+    } catch { Write-Log "Couldn't read the boot menu: $($_.Exception.Message)" }
+
+    # The script suspends BitLocker for 3 restarts. Make sure it came back on.
+    $bl = Get-OsBitLocker
+    if ($bl -and "$($bl.VolumeStatus)" -eq 'FullyEncrypted' -and "$($bl.ProtectionStatus)" -ne 'On') {
+        if ($awaitingRestart) {
+            Write-Log 'Note: BitLocker is suspended until setup''s restarts are done.'
+        } elseif ($state -and $state.BitLockerSuspended) {
+            try { Resume-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null; Write-Log 'BitLocker was still suspended from the repair; resumed it.' }
+            catch { $problems += "BitLocker is still suspended and couldn't be resumed: $($_.Exception.Message)" }
+        } else {
+            $problems += 'BitLocker protection is suspended on the system drive. Resume it with: Resume-BitLocker -MountPoint C:'
+        }
+    } elseif ($bl) { Write-Log "OK: BitLocker protection is $($bl.ProtectionStatus)." }
+
+    # The script paused Windows Update for the run. Lift it now, unless the restart is still to come.
+    if ($state -and $state.UpdatesPaused) {
+        if ($awaitingRestart) { Write-Log 'Note: Windows Update stays paused until the restart is done.' }
+        else {
+            Restore-WindowsUpdatePause -Saved $state.PreviousUpdatePause
+            Write-Log 'Windows Update pause from the repair lifted (previous settings restored).'
+        }
     }
 
     if ($minVer) {
@@ -436,7 +662,10 @@ if ($Verify) {
 
     try {
         $health = (Repair-WindowsImage -Online -CheckHealth -ErrorAction Stop).ImageHealthState
-        if ("$health" -eq 'Healthy') { Write-Log 'OK: component store is healthy (DISM CheckHealth).' }
+        # CheckHealth only reports whether Windows has flagged the store as corrupt; it doesn't
+        # check that every component is present. The staging-failure check above is the real test.
+        if ("$health" -eq 'Healthy' -and $newFailures -eq 0) { Write-Log 'OK: DISM CheckHealth has no corruption flagged.' }
+        elseif ("$health" -eq 'Healthy') { Write-Log 'Note: DISM CheckHealth has no corruption flagged, but that doesn''t prove all components are present: updates are still failing with 0x800f081f (see PROBLEM below).' }
         else { $problems += "DISM CheckHealth reports the component store as $health." }
     } catch {
         Write-Log "Couldn't run DISM CheckHealth: $($_.Exception.Message)"
@@ -487,7 +716,7 @@ if ($stagingFailures -eq 0 -and -not $Force) {
 
 $freeGB = [math]::Round((Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':'))).Free / 1GB, 1)
 Write-Log "Free space on ${env:SystemDrive}: $freeGB GB"
-if ($freeGB -lt 30) { Exit-With 21 'Less than 30 GB free (ISO + setup need about 30 GB).' }
+if ($freeGB -lt 40) { Exit-With 21 'Less than 40 GB free (ISO + a copy of its contents + setup need about 40 GB).' }
 
 $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
 if ($battery -and ($battery | Where-Object { $_.BatteryStatus -eq 1 })) {
@@ -501,6 +730,18 @@ if (Test-RebootPending) {
 
 if (Get-Process -Name SetupHost, SetupPrep -ErrorAction SilentlyContinue) {
     Exit-With 28 'Windows Setup is already running on this device (another upgrade or repair in progress).'
+}
+if (Test-StagedAwaitingRestart) {
+    Exit-With 28 'A repair is already staged and waiting for a restart. Restart the device to finish it, then run -Verify.'
+}
+try {
+    $leftover = Get-SetupBootEntries
+    if ($leftover.Count -gt 0) {
+        Exit-With 33 "The boot menu still has $($leftover.Count) Windows Setup entries from an earlier attempt (these can cause a WinRE 'Windows Rollback' loop). Run this script with -RepairBootMenu, restart, then try again."
+    }
+    Write-Log 'Boot menu: no leftover Windows Setup entries.'
+} catch {
+    Write-Log "WARNING: couldn't read the boot menu ($($_.Exception.Message))."
 }
 
 # --- Pick the ISO and its expected hash ---------------------------------------------
@@ -581,24 +822,40 @@ try {
     Exit-With 23 "Couldn't get the ISO: $($_.Exception.Message)"
 }
 
-# --- Mount and check the ISO matches the device ---------------------------------------
+# --- Copy the ISO's contents to a folder and check they match the device -----------------
+# Setup runs from this folder, not the mounted ISO: with a "DVD" attached, BitLocker can
+# refuse to reseal to the TPM (0x80310030, bootable media detected) during setup.
+$mediaDir = Join-Path $workDir 'Media'
+function Remove-Media {
+    if (Test-Path $mediaDir) {
+        Remove-Item -LiteralPath $mediaDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $mediaDir) { Write-Log "WARNING: couldn't fully delete $mediaDir. Delete it manually to free about 8-9 GB." }
+    }
+}
+
 $mounted = $false
 try {
     Write-Log 'Mounting the ISO ...'
     $img = Mount-DiskImage -ImagePath $isoPath -PassThru
     $mounted = $true
-    $drive = (($img | Get-Volume).DriveLetter | Select-Object -First 1) + ':'
-    Write-Log "ISO mounted as $drive. Checking setup.exe and the Windows image ..."
+    $vol = $img | Get-Volume
+    $drive = ($vol.DriveLetter | Select-Object -First 1) + ':'
+    Write-Log "ISO mounted as $drive. Copying its contents to $mediaDir (progress every 15 seconds) ..."
+    Copy-MediaWithProgress -From $drive -To $mediaDir -TotalBytes ([long]$vol.Size - [long]$vol.SizeRemaining)
+    Dismount-DiskImage -ImagePath $isoPath | Out-Null
+    $mounted = $false
+    Write-Log 'ISO dismounted. Checking setup.exe and the Windows image ...'
 
-    $setupExe = "$drive\setup.exe"
+    $setupExe = Join-Path $mediaDir 'setup.exe'
+    if (-not (Test-Path $setupExe)) { throw 'No setup.exe on the ISO.' }
     $sig = Get-AuthenticodeSignature -FilePath $setupExe
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
-        Dismount-DiskImage -ImagePath $isoPath | Out-Null; $mounted = $false
+        Remove-Media
         Exit-With 27 ("setup.exe signature check failed: status {0}, signer {1}" -f $sig.Status, $sig.SignerCertificate.Subject)
     }
     Write-Log 'setup.exe is signed by Microsoft.'
 
-    $imageFile = @("$drive\sources\install.wim", "$drive\sources\install.esd") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $imageFile = @("$mediaDir\sources\install.wim", "$mediaDir\sources\install.esd") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $imageFile) { throw 'No install.wim or install.esd on the ISO.' }
 
     $match = $null
@@ -621,8 +878,9 @@ try {
     if ($match.Languages -notcontains $langTag) { throw "ISO language ($isoLangs) doesn't match the device ($langTag); apps and files can't be kept." }
     Write-Log 'ISO matches this device.'
 } catch {
-    if ($mounted) { Dismount-DiskImage -ImagePath $isoPath | Out-Null }
-    Exit-With 24 "ISO check failed: $($_.Exception.Message)"
+    if ($mounted) { Dismount-DiskImage -ImagePath $isoPath -ErrorAction SilentlyContinue | Out-Null }
+    Remove-Media
+    Exit-With 24 "Copying or checking the ISO failed: $($_.Exception.Message)"
 }
 
 $known = @{
@@ -640,7 +898,7 @@ if ($CompatScanOnly) {
                   '/dynamicupdate', 'disable', '/copylogs', "`"$setupLogDir`"")
     Write-Log "Running the compatibility scan: setup.exe $($scanArgs -join ' ')"
     $code = Invoke-SetupWithProgress -SetupExe $setupExe -Arguments $scanArgs -TimeoutMinutes $SetupTimeoutMinutes
-    Dismount-DiskImage -ImagePath $isoPath | Out-Null
+    Remove-Media
     if ($null -eq $code) { Exit-With 30 'The compatibility scan timed out and was stopped.' }
     $hex = '0x{0:X8}' -f $code
     if ($hex -eq '0xC1900210') { Exit-With 13 'Compatibility scan passed: no problems found. The verified ISO is cached for the real run.' }
@@ -648,21 +906,74 @@ if ($CompatScanOnly) {
     Exit-With 25 "Compatibility scan found a problem: $hex. $reason Logs: $setupLogDir"
 }
 
+# --- Suspend BitLocker ----------------------------------------------------------------
+# Setup normally does this itself by resealing to the TPM. When that fails, setup's
+# restarts can hit BitLocker recovery or roll back. Suspending it ourselves for 3 restarts
+# avoids depending on that; it resumes automatically after the third restart.
+$blSuspended = $false
+$bl = Get-OsBitLocker
+if ($bl -and "$($bl.ProtectionStatus)" -eq 'On') {
+    try {
+        Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 3 -ErrorAction Stop | Out-Null
+        $blSuspended = $true
+        Write-Log 'BitLocker suspended for the next 3 restarts (it resumes automatically; resumed straight away if setup fails).'
+    } catch {
+        Remove-Media
+        Exit-With 34 "Couldn't suspend BitLocker: $($_.Exception.Message)"
+    }
+} elseif ($bl) {
+    Write-Log "BitLocker protection is $($bl.ProtectionStatus); nothing to suspend."
+}
+
+function Resume-OsBitLocker {
+    if (-not $blSuspended) { return }
+    try { Resume-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null; Write-Log 'BitLocker resumed.' }
+    catch { Write-Log "WARNING: couldn't resume BitLocker ($($_.Exception.Message)). Resume it manually: Resume-BitLocker -MountPoint $env:SystemDrive" }
+}
+
+# --- Pause Windows Update ---------------------------------------------------------------
+# Otherwise Windows Update can start its own setup run while the repair is staged, which
+# replaces the staged repair (there's only one C:\$WINDOWS.~BT) and rolls back if interrupted.
+$wuPaused = $false
+$wuSaved  = $null
+if ($PauseUpdatesDays -gt 0) {
+    try {
+        $wuSaved  = Get-WuPauseSettings
+        $until    = Suspend-WindowsUpdate -Days $PauseUpdatesDays
+        $wuPaused = $true
+        Write-Log ("Windows Update paused until {0:yyyy-MM-dd HH:mm} UTC so it can't start its own setup run on top of the repair. -Verify lifts the pause." -f $until)
+    } catch {
+        Write-Log "WARNING: couldn't pause Windows Update ($($_.Exception.Message)). Restart promptly after staging (use -Reboot)."
+    }
+} else {
+    Write-Log 'Not pausing Windows Update (-PauseUpdatesDays 0). Restart promptly after staging so it can''t replace the repair.'
+}
+
+function Resume-WindowsUpdatePause {
+    if (-not $wuPaused) { return }
+    Restore-WindowsUpdatePause -Saved $wuSaved
+    Write-Log 'Windows Update pause lifted (previous settings restored).'
+}
+
 # --- Run setup --------------------------------------------------------------------
+# Always /noreboot: the script does the restart itself (with -Reboot), so it can warn
+# the user and force it past apps that would otherwise cancel it.
 $setupArgs = @(
     '/auto', 'upgrade', '/quiet', '/eula', 'accept',
     '/dynamicupdate', 'enable', '/compat', 'ignorewarning',
-    '/showoobe', 'none', '/copylogs', "`"$setupLogDir`""
+    '/showoobe', 'none', '/noreboot', '/copylogs', "`"$setupLogDir`""
 )
-if (-not $Reboot) { $setupArgs += '/noreboot' }
 
 Write-Log "Running setup.exe $($setupArgs -join ' ')"
 Write-Log "This can take up to about 3 hours before the restart. Progress every 30 seconds; timeout $SetupTimeoutMinutes minutes."
 $code = Invoke-SetupWithProgress -SetupExe $setupExe -Arguments $setupArgs -TimeoutMinutes $SetupTimeoutMinutes
 
-if ((Get-DiskImage -ImagePath $isoPath -ErrorAction SilentlyContinue).Attached) { Dismount-DiskImage -ImagePath $isoPath | Out-Null }
+# Setup has copied what it needs into C:\$WINDOWS.~BT, so the media copy can go either way.
+Remove-Media
 
 if ($null -eq $code) {
+    Resume-OsBitLocker
+    Resume-WindowsUpdatePause
     Exit-With 30 "Setup timed out after $SetupTimeoutMinutes minutes and was stopped. Nothing was applied; the ISO is kept for a re-run."
 }
 
@@ -671,8 +982,9 @@ Write-Log "setup.exe exit code $code ($hex)"
 
 # setup.exe returns 0 on success, or 3 when it's staged and waiting for a restart.
 if ($code -in 0, 3) {
-    @{ StagedAt = (Get-Date).ToString('o'); BuildBefore = "$current"; Iso = $isoName } |
-        ConvertTo-Json | Set-Content -Path $stateFile
+    @{ StagedAt = (Get-Date).ToString('o'); BuildBefore = "$current"; Iso = $isoName; BitLockerSuspended = $blSuspended
+       UpdatesPaused = $wuPaused; PreviousUpdatePause = $wuSaved } |
+        ConvertTo-Json -Depth 3 | Set-Content -Path $stateFile
     try {
         $isoGB = [math]::Round((Get-Item $isoPath).Length / 1GB, 1)
         Remove-Item -Path $isoPath, $isoMarker -Force -ErrorAction Stop
@@ -681,9 +993,18 @@ if ($code -in 0, 3) {
         Write-Log "WARNING: couldn't delete the ISO at $isoPath ($($_.Exception.Message)). Delete it manually to free about 8-9 GB."
     }
     $next = 'After the restart, run this script with -Verify to confirm the repair.'
-    if ($Reboot) { Exit-With 0 "Setup staged. The device will restart to finish (30-60 minutes, several restarts). $next" }
-    Exit-With 0 "Setup staged. Restart the device to finish (30-60 minutes, several restarts). $next"
+    if ($Reboot) {
+        $msg = "IT maintenance: this PC will restart in $RebootDelayMinutes minute(s) to finish a Windows repair. Please save your work. After the restart the repair takes 30-60 minutes; leave the PC plugged in and don't turn it off."
+        $out = (& shutdown.exe /r /f /t ($RebootDelayMinutes * 60) /d p:4:1 /c $msg 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) {
+            Exit-With 0 "Setup staged. Restart scheduled in $RebootDelayMinutes minute(s) (forced; the user has been warned). The repair finishes after the restart (30-60 minutes, several restarts). $next"
+        }
+        Write-Log "WARNING: couldn't schedule the restart ($out)."
+    }
+    Exit-With 0 "Setup staged. Restart the device to finish: Restart, not Shut down (30-60 minutes, several restarts). BitLocker stays suspended until then. $next"
 }
 
+Resume-OsBitLocker
+Resume-WindowsUpdatePause
 $reason = if ($known.ContainsKey($hex)) { $known[$hex] } else { 'See setupact.log for details.' }
 Exit-With 25 ("Setup failed with {0}: {1} Logs: {2} and C:\`$WINDOWS.~BT\Sources\Panther\setupact.log" -f $hex, $reason, $setupLogDir)
