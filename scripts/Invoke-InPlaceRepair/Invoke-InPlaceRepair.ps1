@@ -865,11 +865,18 @@ Write-Log "ISO source: $isoName"
 # Show the link's shape (length and parameter names, never their values) so a link that
 # arrived cut short (e.g. an RMM dropping everything after the first '&') is easy to spot.
 if ($IsoSource -match '^https://') {
+    # Some RMMs cut a value at the first '&'. A link pasted with each '&' written as %26
+    # gets through intact; turn those back into '&' here. (%26 never appears in Microsoft's
+    # signed parts, which are base64.)
+    if ($IsoSource -match '\?' -and $IsoSource -notmatch '&' -and $IsoSource -match '%26') {
+        $IsoSource = $IsoSource -replace '%26', '&'
+        Write-Log "Turned %26 back into '&' in the link."
+    }
     $q = if ($IsoSource -match '\?(.*)$') { $Matches[1] } else { '' }
     $paramNames = @($q -split '&' | Where-Object { $_ } | ForEach-Object { ($_ -split '=', 2)[0] })
     Write-Log ("Link: {0} characters, parameters: {1}" -f $IsoSource.Length, $(if ($paramNames) { $paramNames -join ', ' } else { 'none' }))
     if ($IsoSource -match '^https://[^/]*\.microsoft\.com/' -and $q -and $IsoSource -notmatch '[?&]P1=\d+') {
-        Exit-With 23 "The download link looks cut off: it has no P1/P2 parts, so Microsoft will refuse it (403). The tool that passed it on probably dropped everything after the first '&'. Use a UNC path (\\server\share\file.iso) or check the variable holds the whole link."
+        Exit-With 23 "The download link looks cut off: it has no P1/P2 parts, so Microsoft will refuse it (403). The tool that passed it on probably dropped everything after the first '&'. Paste the link with every '&' replaced by %26, or use a link with no '&' in it, or a UNC path."
     }
 }
 
