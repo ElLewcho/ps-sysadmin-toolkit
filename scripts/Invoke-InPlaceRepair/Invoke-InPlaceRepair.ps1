@@ -214,55 +214,16 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
     Write-Host 'WARNING: running in 32-bit PowerShell and could not relaunch in 64-bit. Results may be unreliable.'
 }
 
-# --- NinjaOne script variables --------------------------------------------------------
-# NinjaOne passes script variables as environment variables (named after the variable,
-# camelCase). Anything given as a normal parameter wins. #NINJA-VARS-START
-function Get-NinjaVar([string[]]$Names) {
-    foreach ($n in $Names) { $v = [Environment]::GetEnvironmentVariable($n); if ($v -and $v.Trim() -and $v.Trim() -ne 'null') { return $v.Trim() } }
-    return $null
+# --- NinjaOne ---------------------------------------------------------------------------
+# One NinjaOne script variable: "ISO Source" (String/Text, calculated name isoSource).
+# Run that way, the script does the full hands-off repair: no hash check (setup.exe's
+# signature is still checked), restart 10 minutes after staging, automatic -Verify after.
+# A wrong ISO (language, edition, build) stops with exit 24 and says why. #NINJA-VARS-START
+if (-not $IsoSource -and -not $IsoByLanguage -and $env:isoSource -and $env:isoSource.Trim()) {
+    $IsoSource = $env:isoSource.Trim()
+    if (-not $IsoSha256) { $SkipHashCheck = [switch]$true }
+    if (-not $PSBoundParameters.ContainsKey('Reboot')) { $Reboot = [switch]$true }
 }
-function Test-NinjaTrue([string]$Value) { return "$Value" -match '^(true|1|yes|on|checked)$' }
-
-$ninjaMode = Get-NinjaVar 'mode'
-if ($ninjaMode -and -not ($CheckOnly -or $CompatScanOnly -or $Verify -or $RepairBootMenu)) {
-    switch -Regex ($ninjaMode) {
-        '^check'        { $CheckOnly      = [switch]$true }
-        '^compat'       { $CompatScanOnly = [switch]$true }
-        '^verify'       { $Verify         = [switch]$true }
-        'boot ?menu'    { $RepairBootMenu = [switch]$true }
-        '^repair$'      { }
-        default         { Write-Host "Unknown Mode '$ninjaMode' (use Repair, Check only, Compat scan only, Verify or Repair boot menu)."; exit 32 }
-    }
-}
-if (-not $IsoSource -and -not $IsoByLanguage) {
-    $IsoSource = Get-NinjaVar 'isoSource'
-    $byLang = @{}
-    $us = Get-NinjaVar 'isoEnUs', 'isoEnus', 'isoEnUS'; if ($us) { $byLang['en-US'] = $us }
-    $gb = Get-NinjaVar 'isoEnGb', 'isoEngb', 'isoEnGB'; if ($gb) { $byLang['en-GB'] = $gb }
-    if ($byLang.Count -gt 0) { $IsoByLanguage = $byLang }
-}
-if (-not $IsoSha256) {
-    $IsoSha256 = Get-NinjaVar 'isoSha256'
-    if (-not $IsoSha256) {
-        $hashes = @{}
-        $h = Get-NinjaVar 'isoSha256EnUs', 'isoSha256Enus'; if ($h) { $hashes['en-US'] = $h }
-        $h = Get-NinjaVar 'isoSha256EnGb', 'isoSha256Engb'; if ($h) { $hashes['en-GB'] = $h }
-        if ($hashes.Count -gt 0) { $IsoSha256 = $hashes }
-    }
-}
-if (-not $MinVersion) { $MinVersion = Get-NinjaVar 'minVersion' }
-foreach ($sw in 'SkipHashCheck', 'Reboot', 'Force', 'AllowFeatureUpgrade', 'IgnorePendingRestart', 'NoAutoVerify') {
-    $envName = $sw.Substring(0, 1).ToLower() + $sw.Substring(1)
-    if (-not $PSBoundParameters.ContainsKey($sw) -and (Test-NinjaTrue (Get-NinjaVar $envName))) { Set-Variable -Name $sw -Value ([switch]$true) }
-}
-foreach ($num in 'RebootDelayMinutes', 'PauseUpdatesDays', 'DownloadTimeoutMinutes', 'SetupTimeoutMinutes') {
-    $envName = $num.Substring(0, 1).ToLower() + $num.Substring(1)
-    $v = Get-NinjaVar $envName
-    if (-not $PSBoundParameters.ContainsKey($num) -and $v) {
-        try { Set-Variable -Name $num -Value ([int]$v) } catch { Write-Host "Script variable $envName must be a whole number in range (got '$v')."; exit 32 }
-    }
-}
-if (-not $CustomField) { $CustomField = Get-NinjaVar 'customField' }
 # #NINJA-VARS-END
 
 $ErrorActionPreference = 'Stop'

@@ -110,22 +110,11 @@ The same thing as single strings, for RMM tools that only pass text parameters:
 
 ### Running it from NinjaOne
 
-The script reads NinjaOne **script variables**, so you don't have to type parameters. In **Administration > Library > Automation**, add it as a PowerShell script, set **Run As: System**, and give it a **timeout of at least 5 hours**. Then add these script variables. NinjaOne turns each name into an environment variable; check that the calculated name it shows matches the third column.
+1. Add the script in **Administration > Library > Automation** (PowerShell, **Run As: System**, timeout at least 5 hours).
+2. Add one script variable: **ISO Source**, type **String/Text** (calculated name `isoSource`).
+3. Run it and paste the ISO link or UNC path into that box.
 
-| Variable name | Type | Calculated name | What it does |
-|---|---|---|---|
-| ISO En US | String/Text | `isoEnUs` | Link or UNC path to the en-US ISO |
-| ISO En GB | String/Text | `isoEnGb` | Link or UNC path to the en-GB ISO |
-| ISO SHA256 En US | String/Text | `isoSha256EnUs` | Optional: SHA-256 of the en-US ISO |
-| ISO SHA256 En GB | String/Text | `isoSha256EnGb` | Optional: SHA-256 of the en-GB ISO |
-| Skip Hash Check | Checkbox | `skipHashCheck` | Tick if you have no hashes |
-| Min Version | String/Text | `minVersion` | Optional: target build, e.g. `26300.10251` |
-| Mode | Dropdown | `mode` | `Repair` (default), `Check only`, `Compat scan only`, `Verify`, `Repair boot menu` |
-| Reboot | Checkbox | `reboot` | Tick for a hands-off run (restart after staging) |
-| Reboot Delay Minutes | Integer | `rebootDelayMinutes` | Warning before the restart; default 10 |
-| Force | Checkbox | `force` | Run even without 0x800f081f failures |
-
-Optional extras with the same naming pattern: `pauseUpdatesDays` (Integer), `noAutoVerify` (Checkbox), `isoSource` (String, one ISO for every device), `customField` (String). Anything typed in **Preset Parameter** overrides the variables.
+That's the whole hands-off repair: it skips the hash check (setup.exe's signature is still checked), restarts 10 minutes after staging with a warning to the user, and checks the result by itself after the restart. If the ISO is the wrong language, edition or build for the device, it stops with exit 24 and says why.
 
 ### Parameters
 
