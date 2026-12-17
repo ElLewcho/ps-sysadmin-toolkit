@@ -12,12 +12,6 @@ PowerShell scripts for Windows endpoint repair and management, written to run at
 
 Each script's folder has a README with usage, parameters and exit codes.
 
-## Fixing updates that keep failing with 0x800f081f
-
-1. Run **Repair-ComponentStore** with the failing KB.
-2. If it exits with `2` or `4`, run **Invoke-InPlaceRepair** with a matching Windows ISO and its SHA-256 hash.
-3. Restart, then run **Invoke-InPlaceRepair -Verify** to confirm the repair worked.
-
 ## Requirements
 
 - **PowerShell:** Windows PowerShell 5.1.
