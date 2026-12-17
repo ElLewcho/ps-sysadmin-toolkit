@@ -13,7 +13,7 @@
       Clear              Checkbox      remove the notice now (Title and Message are ignored)
 
     By hand:
-      .\Set-LoginBanner.ps1 -Title 'LAB MACHINE NOTICE' -Message 'Please restart this PC today.'
+      .\Set-LoginBanner.ps1 -Title 'NOTICE' -Message 'Please restart this PC today.'
       .\Set-LoginBanner.ps1 -Clear
 
     Run as administrator or System.
