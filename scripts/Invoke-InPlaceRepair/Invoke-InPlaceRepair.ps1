@@ -862,6 +862,17 @@ if ($IsoSource -notmatch '^(https://|\\\\)') { Exit-With 32 "ISO source must be 
 $isoName = ($IsoSource -split '[?#]')[0] -split '[/\\]' | Select-Object -Last 1
 Write-Log "ISO source: $isoName"
 
+# Show the link's shape (length and parameter names, never their values) so a link that
+# arrived cut short (e.g. an RMM dropping everything after the first '&') is easy to spot.
+if ($IsoSource -match '^https://') {
+    $q = if ($IsoSource -match '\?(.*)$') { $Matches[1] } else { '' }
+    $paramNames = @($q -split '&' | Where-Object { $_ } | ForEach-Object { ($_ -split '=', 2)[0] })
+    Write-Log ("Link: {0} characters, parameters: {1}" -f $IsoSource.Length, $(if ($paramNames) { $paramNames -join ', ' } else { 'none' }))
+    if ($IsoSource -match '^https://[^/]*\.microsoft\.com/' -and $q -and $IsoSource -notmatch '[?&]P1=\d+') {
+        Exit-With 23 "The download link looks cut off: it has no P1/P2 parts, so Microsoft will refuse it (403). The tool that passed it on probably dropped everything after the first '&'. Use a UNC path (\\server\share\file.iso) or check the variable holds the whole link."
+    }
+}
+
 # Microsoft download links carry their expiry in P1 (Unix time). Catch expired ones early.
 if ($IsoSource -match '[?&]P1=(\d+)') {
     $expires = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime
