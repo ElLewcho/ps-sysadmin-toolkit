@@ -110,11 +110,17 @@ The same thing as single strings, for RMM tools that only pass text parameters:
 
 ### Running it from NinjaOne
 
-1. Add the script in **Administration > Library > Automation** (PowerShell, **Run As: System**, timeout at least 5 hours).
-2. Add one script variable: **ISO Source**, type **String/Text** (calculated name `isoSource`).
-3. Run it and paste the ISO link or UNC path into that box.
+Add the script in **Administration > Library > Automation** (PowerShell, **Run As: System**, timeout at least 5 hours) with these script variables:
 
-That's the whole hands-off repair: it skips the hash check (setup.exe's signature is still checked), restarts 10 minutes after staging with a warning to the user, and checks the result by itself after the restart. If the ISO is the wrong language, edition or build for the device, it stops with exit 24 and says why.
+| Variable | Type | What it does |
+|---|---|---|
+| IsoSource | String/Text | Link or UNC path to the ISO |
+| Repair Boot Menu | Checkbox | Only remove leftover setup boot entries (the WinRE loop fix); no ISO needed |
+| Ignore Pending Restart | Checkbox | Run even if the device is waiting to restart |
+| Force | Checkbox | Repair even without 0x800f081f failures |
+| Reboot | Checkbox | Restart 10 minutes after staging, with a warning to the user |
+
+From NinjaOne the hash check is skipped (setup.exe's signature is still checked), and the result is checked by itself after the restart. If the ISO is the wrong language, edition or build for the device, it stops with exit 24 and says why.
 
 ### Parameters
 

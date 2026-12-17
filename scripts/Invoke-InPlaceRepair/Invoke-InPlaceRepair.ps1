@@ -215,15 +215,26 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 # --- NinjaOne ---------------------------------------------------------------------------
-# One NinjaOne script variable: "ISO Source" (String/Text, calculated name isoSource).
-# Run that way, the script does the full hands-off repair: no hash check (setup.exe's
-# signature is still checked), restart 10 minutes after staging, automatic -Verify after.
-# A wrong ISO (language, edition, build) stops with exit 24 and says why. #NINJA-VARS-START
-if (-not $IsoSource -and -not $IsoByLanguage -and $env:isoSource -and $env:isoSource.Trim()) {
-    $IsoSource = $env:isoSource.Trim()
+# NinjaOne script variables (environment variables; names aren't case-sensitive):
+#   IsoSource (String/Text)              link or UNC path to the ISO
+#   Repair Boot Menu (Checkbox)          only remove leftover setup boot entries (WinRE loop fix)
+#   Ignore Pending Restart (Checkbox)    run even if the device is waiting to restart
+#   Force (Checkbox)                     repair even without 0x800f081f failures
+#   Reboot (Checkbox)                    restart 10 minutes after staging (on if the box is missing)
+# From NinjaOne the hash check is skipped (setup.exe's signature is still checked).
+# A wrong ISO (language, edition, build) stops with exit 24 and says why.
+# Typed parameters always win. #NINJA-VARS-START
+function Test-NinjaBox([string]$Name) { "$([Environment]::GetEnvironmentVariable($Name))".Trim() -match '^(true|1|yes)$' }
+if (-not $IsoSource -and -not $IsoByLanguage -and "$env:isoSource".Trim()) {
+    $IsoSource = "$env:isoSource".Trim()
     if (-not $IsoSha256) { $SkipHashCheck = [switch]$true }
-    if (-not $PSBoundParameters.ContainsKey('Reboot')) { $Reboot = [switch]$true }
+    if (-not $PSBoundParameters.ContainsKey('Reboot')) {
+        $Reboot = [switch](($null -eq $env:reboot) -or (Test-NinjaBox 'reboot'))
+    }
 }
+if (-not $PSBoundParameters.ContainsKey('RepairBootMenu')       -and (Test-NinjaBox 'repairBootMenu'))       { $RepairBootMenu       = [switch]$true }
+if (-not $PSBoundParameters.ContainsKey('IgnorePendingRestart') -and (Test-NinjaBox 'ignorePendingRestart')) { $IgnorePendingRestart = [switch]$true }
+if (-not $PSBoundParameters.ContainsKey('Force')                -and (Test-NinjaBox 'force'))                { $Force                = [switch]$true }
 # #NINJA-VARS-END
 
 $ErrorActionPreference = 'Stop'
